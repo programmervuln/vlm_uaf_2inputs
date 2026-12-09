@@ -7,80 +7,55 @@ import matplotlib.pyplot as plt
 # ============================================================
 
 C_CODE = r"""
+#include <cstdlib>
 #include <cstdio>
-#include <cstring>
 
-struct AVStreamLike {
-    int id;
-    int bit_rate;
-    int start_time;
-    int duration;
+struct BasicBlock {
+    BasicBlock* next;
+    BasicBlock* prev;
+    unsigned long id;
 };
 
-static void ff_free_stream(AVStreamLike *st) {
-    delete st;
+static BasicBlock* r_anal_bb_new() {
+    BasicBlock* bb =
+        (BasicBlock*)std::calloc(1, sizeof(BasicBlock));
+
+    if (bb) {
+        bb->id = 1;
+    }
+
+    return bb;
 }
 
-static int ff_rm_read_mdpr_codecdata(
-    AVStreamLike *st, const char *mime) {
-
-    if (mime &&
-        std::strcmp(mime, "logical-fileinfo") == 0) {
-        ff_free_stream(st);
-    }
-    return 0;
+static void r_list_delete(BasicBlock* bb) {
+    std::free(bb);
 }
 
-static int rm_read_multi(
-    AVStreamLike *st, const char *mime) {
-
-    const int number_of_mdpr = 2;
-
-    for (int i = 0; i < number_of_mdpr; ++i) {
-        AVStreamLike *st2;
-
-        if (i > 0) {
-            st2 = new AVStreamLike{};
-
-            volatile int old_id = st->id;
-            volatile int old_rate = st->bit_rate;
-            volatile int old_start = st->start_time;
-            volatile int old_duration = st->duration;
-
-            st2->id = old_id + (i << 16);
-            st2->bit_rate = old_rate;
-            st2->start_time = old_start;
-            st2->duration = old_duration;
-        } else {
-            st2 = st;
-        }
-
-        ff_rm_read_mdpr_codecdata(st2, mime);
-
-        if (i > 0 && mime == nullptr) {
-            delete st2;
-        }
+static void r_anal_bb_free(BasicBlock* bb) {
+    if (bb == nullptr) {
+        return;
     }
-    return 0;
+
+    if (bb->next != nullptr) {
+        bb->next->prev = nullptr;
+    }
+
+    std::printf("Block ID: %lu\n", bb->id);
 }
 
-int main(int argc, char **argv) {
-    const bool fixed =
-        (argc > 1 &&
-         std::strcmp(argv[1], "--fixed") == 0);
+static void r_anal_fcn_free(BasicBlock* bb) {
+    r_list_delete(bb);
+    r_anal_bb_free(bb);
+}
 
-    AVStreamLike *stream =
-        new AVStreamLike{1, 128000, 0, 60000};
+int main() {
+    BasicBlock* bb = r_anal_bb_new();
 
-    const char *mime =
-        fixed ? nullptr : "logical-fileinfo";
-
-    rm_read_multi(stream, mime);
-
-    if (fixed) {
-        delete stream;
-        std::puts("Fixed-path simulation completed without UAF.");
+    if (!bb) {
+        return 1;
     }
+
+    r_anal_fcn_free(bb);
     return 0;
 }
 """
@@ -132,19 +107,77 @@ def matching_brace(code, open_pos):
 
 
 # Automatically identify C/C++ function definitions.
+# This parser does not require any CVE-specific function names.
+# It supports common C/C++ return types, pointer/reference returns,
+# qualifiers, namespaces, and multiline signatures.
 FUNCTION_RE = re.compile(
     r"""
     ^[ \t]*
-    (?:(?:static|inline|constexpr|virtual|extern|friend|explicit)\s+)*
-    (?:[A-Za-z_]\w*(?:::\w+)*(?:\s*<[^;{}()]*>)?\s*[*&]*\s+)+
-    (?P<name>[A-Za-z_]\w*)\s*
-    \((?P<params>[^;{}]*)\)
-    \s*(?:const\s*)?
+    (?:(?:static|inline|constexpr|virtual|extern|friend|explicit|)
+       \s*)*
+    (?P<return_type>
+        (?:const\s+)?
+        (?:[A-Za-z_]\w*(?:::\w+)*(?:\s*<[^;{}()]*>)?)
+        (?:\s*[*&]+)?
+    )
+    \s+
+    (?P<name>[A-Za-z_]\w*(?:::\w+)*)\s*
+    \(
+        (?P<params>[^;{}]*)
+    \)
+    \s*
+    (?:const\s*)?
     (?:noexcept(?:\s*\([^)]*\))?\s*)?
+    (?:override\s*)?
     \{
     """,
     re.MULTILINE | re.VERBOSE
 )
+
+
+def extract_functions(code):
+    """
+    Automatically extract every recognizable function definition.
+
+    Returns a dictionary keyed by function name. No function names are
+    hard-coded. Braces are matched to preserve nested control blocks.
+    """
+    functions = {}
+
+    for match in FUNCTION_RE.finditer(code):
+        name = match.group("name")
+        open_pos = match.end() - 1
+        close_pos = matching_brace(code, open_pos)
+
+        if close_pos is None:
+            print(f"[WARN] Skipping {name}: unmatched function braces.")
+            continue
+
+        # Preserve overloads rather than silently overwriting same-name
+        # functions. Existing call-graph code can still use the base name.
+        key = name
+        overload_index = 2
+        while key in functions:
+            key = f"{name}__overload{overload_index}"
+            overload_index += 1
+
+        functions[key] = {
+            "name": name,
+            "return_type": match.group("return_type").strip(),
+            "params": parameter_names(match.group("params")),
+            "body": code[open_pos + 1:close_pos],
+            "signature": code[match.start():open_pos].strip(),
+            "start": match.start(),
+        }
+
+    if not functions:
+        raise ValueError(
+            "No C/C++ function definitions were identified. "
+            "This regex-based parser supports common definitions; "
+            "for macros/templates/function-pointer declarators use Clang AST."
+        )
+
+    return functions
 
 
 def split_args(text):
@@ -264,7 +297,8 @@ def find_calls(body, function_names):
     calls = []
 
     for name in function_names:
-        for match in re.finditer(r"\b" + re.escape(name) + r"\s*\(", body):
+        source_name = name.split("__overload", 1)[0]
+        for match in re.finditer(r"\b" + re.escape(source_name) + r"\s*\(", body):
             open_pos = body.find("(", match.start())
             close_pos = matching_paren(body, open_pos)
             if close_pos is None:
@@ -272,6 +306,7 @@ def find_calls(body, function_names):
 
             calls.append({
                 "name": name,
+                "source_name": source_name,
                 "start": match.start(),
                 "end": close_pos + 1,
                 "args": split_args(body[open_pos + 1:close_pos]),
@@ -455,67 +490,123 @@ def loop_ranges(body):
     return ranges
 
 
+def find_accessor(func_name, param_index, functions, stack=None):
+    if stack is None:
+        stack = set()
+    state = (func_name, param_index)
+    if state in stack or func_name not in functions:
+        return None
+    info = functions[func_name]
+    if param_index >= len(info["params"]):
+        return None
+    stack = set(stack)
+    stack.add(state)
+    body = info["body"]
+    aliases = alias_group(body, info["params"][param_index])
+
+    for var in aliases:
+        match = re.search(
+            r"\b" + re.escape(var) + r"\s*->\s*([A-Za-z_]\w*)", body
+        )
+        if match:
+            return func_name, f"{var}->{match.group(1)}"
+
+    for call in find_calls(body, functions.keys()):
+        for arg_index, argument in enumerate(call["args"]):
+            if expr_identifier(argument) in aliases:
+                found = find_accessor(call["name"], arg_index, functions, stack)
+                if found:
+                    return found
+    return None
+
+
 def find_uaf_candidates(functions):
     candidates = []
-
     for caller, info in functions.items():
         body = info["body"]
-        loops = loop_ranges(body)
+        calls = find_calls(body, functions.keys())
+        local_allocs = {
+            item["variable"] for item in find_allocations({caller: info})
+        }
 
-        for call in find_calls(body, functions.keys()):
-            for index, argument in enumerate(call["args"]):
+        for free_call in calls:
+            for index, argument in enumerate(free_call["args"]):
                 arg_var = expr_identifier(argument)
                 if not arg_var:
                     continue
-
-                deallocator = find_deallocator(
-                    call["name"], index, functions
-                )
+                deallocator = find_deallocator(free_call["name"], index, functions)
                 if not deallocator:
                     continue
 
                 aliases = alias_group(body, arg_var)
-
-                # Exclude pointers newly allocated inside this function.
-                local_allocs = {
-                    item["variable"]
-                    for item in find_allocations({caller: info})
-                }
                 aliases.difference_update(local_allocs)
 
-                accesses = []
-                for alias in aliases:
-                    access_re = re.compile(
-                        r"\b" + re.escape(alias)
-                        + r"\s*->\s*([A-Za-z_]\w*)"
-                    )
-
-                    for access in access_re.finditer(body):
-                        after_call = access.start() > call["end"]
-
-                        # A loop may free on iteration 1 and use the
-                        # stale pointer before the call on iteration 2.
-                        same_loop = any(
-                            start < call["start"] < end
-                            and start < access.start() < end
-                            for start, end in loops
+                for later_call in calls:
+                    if later_call["start"] <= free_call["end"]:
+                        continue
+                    for later_index, later_arg in enumerate(later_call["args"]):
+                        if expr_identifier(later_arg) not in aliases:
+                            continue
+                        accessor = find_accessor(
+                            later_call["name"], later_index, functions
                         )
+                        if accessor:
+                            candidates.append({
+                                "caller": caller,
+                                "callee": free_call["name"],
+                                "deallocator": deallocator,
+                                "argument": arg_var,
+                                "accesses": [accessor[1]],
+                                "access_function": accessor[0],
+                            })
 
-                        if after_call or same_loop:
-                            accesses.append(
-                                f"{alias}->{access.group(1)}"
-                            )
+    unique = {}
+    for item in candidates:
+        key = (
+            item["caller"], item["callee"], item["argument"],
+            item["access_function"], tuple(item["accesses"])
+        )
+        unique[key] = item
+    return list(unique.values())
 
-                if accesses:
-                    candidates.append({
-                        "caller": caller,
-                        "callee": call["name"],
-                        "deallocator": deallocator,
-                        "argument": arg_var,
-                        "accesses": sorted(set(accesses)),
-                    })
 
-    return candidates
+
+def function_returns_allocated_pointer(func_name, functions, allocation):
+    body = functions[func_name]["body"]
+    var = allocation["variable"]
+    aliases = forward_aliases(body, {var})
+    return any(
+        re.search(r"\breturn\s+" + re.escape(alias) + r"\s*;", body)
+        for alias in aliases
+    )
+
+
+def returned_allocation_reaches_target(
+    allocation, target_func, functions
+):
+    allocator = allocation["function"]
+    if not function_returns_allocated_pointer(
+        allocator, functions, allocation
+    ):
+        return None
+
+    for caller_name, caller_info in functions.items():
+        body = caller_info["body"]
+        # Match declarations/assignments such as "Type *p = allocator();"
+        pattern = re.compile(
+            r"(?:[A-Za-z_]\w*(?:::\w+)*\s*[*&]+\s*)?"
+            r"([A-Za-z_]\w*)\s*=\s*"
+            + re.escape(allocator) + r"\s*\("
+        )
+        for match in pattern.finditer(body):
+            caller_var = match.group(1)
+            if caller_name == target_func:
+                return caller_var
+            if allocation_reaches(
+                caller_name, caller_var, target_func, functions
+            ):
+                return caller_var
+    return None
 
 
 def build_execution_flow(functions):
@@ -536,13 +627,26 @@ def build_execution_flow(functions):
             if allocation["function"] == candidate["caller"]:
                 continue
 
-            if allocation_reaches(
+            reaches = allocation_reaches(
                 allocation["function"],
                 allocation["variable"],
                 candidate["caller"],
                 functions
-            ):
-                selected = candidate, allocation
+            )
+            returned_var = None
+            if not reaches:
+                returned_var = returned_allocation_reaches_target(
+                    allocation, candidate["caller"], functions
+                )
+                reaches = returned_var is not None
+
+            if reaches:
+                selected = candidate, dict(allocation)
+                if returned_var:
+                    selected[1]["variable"] = returned_var
+                    selected[1]["description"] = (
+                        f"return value of {allocation['function']}()"
+                    )
                 break
         if selected:
             break
@@ -578,7 +682,7 @@ def build_execution_flow(functions):
         {
             "action": "use",
             "var": object_name,
-            "function": candidate["caller"],
+            "function": candidate.get("access_function", candidate["caller"]),
             "description": " / ".join(candidate["accesses"]),
         },
     ]
@@ -664,7 +768,7 @@ def draw_uaf_flow(events):
     ax.set_ylim(-1.6, 1.3)
     ax.axis("off")
     ax.set_title(
-        "CVE-2018-1999013 UAF Memory Operation Sequence",
+        "Automatically Extracted UAF Memory Operation Sequence",
         fontsize=13
     )
     plt.tight_layout()
@@ -688,7 +792,7 @@ def main():
 
     print("\n========== Automatically Identified Functions ==========")
     for name, info in functions.items():
-        print(f"{name}({', '.join(info['params'])})")
+        print(f"{info.get('return_type', '')} {info.get('name', name)}({', '.join(info['params'])})")
 
     events = build_execution_flow(functions)
     print_execution_flow(events)
