@@ -29,7 +29,7 @@ IMG_ROOT = "/zhangliqiang/clip/copyfolder/vlm0/pdg_data/images"
 META_ROOT = "/zhangliqiang/clip/copyfolder/vlm0/pdg_data/meta"
 CODE_ROOT = "/zhangliqiang/clip/copyfolder/vlm0/genchangename"
 MODEL_NAME = "allenai/longformer-base-4096"
-OUTPUT_DIR = "./mlg_uaf_longformer_moba_2048"
+OUTPUT_DIR = "./mlg_uaf_longformer_moba_4096"
 MAX_CODE_LENGTH = 4096
 BLOCK_SIZE, TOP_K = 64, 2
 NUM_LONGFORMER_LAYERS, NUM_MOBA_LAYERS = 6, 4
@@ -223,6 +223,7 @@ class LongformerMoBAEncoder(nn.Module):
             raise ValueError("Use allenai/longformer-base-4096 for up to 4096 tokens.")
         # Load pretrained embeddings and first six pretrained Longformer layers.
         cfg.num_hidden_layers = NUM_LONGFORMER_LAYERS
+        cfg.attention_window = [BLOCK_SIZE] * NUM_LONGFORMER_LAYERS
         self.longformer = LongformerModel.from_pretrained(model_name, config=cfg)
         hidden, heads = cfg.hidden_size, cfg.num_attention_heads
         self.moba = nn.ModuleList([
@@ -351,6 +352,13 @@ def main():
     if args.eval_only:
         if not os.path.isfile(ckpt): raise FileNotFoundError(ckpt)
         state = torch.load(ckpt, map_location=device)
+        saved_length = state.get("max_code_length")
+        if saved_length != args.max_code_length:
+            raise ValueError(
+                f"Checkpoint max_code_length={saved_length}, but the current "
+                f"run requests {args.max_code_length}. Use the matching "
+                "sequence length or train a new checkpoint."
+            )
         model.load_state_dict(state["model_state"])
     else:
         best, stale = -1.0, 0
