@@ -2,7 +2,7 @@
 """
 MLG-UAF: ViT-B/16 + 6 pretrained Longformer layers + 4 MoBA layers + MLP fusion.
 
-Default code length: 2048 tokens; supported: 512/1024/2048/4096.
+Default code length: 4096 tokens; supported: 512/1024/2048/4096.
 MoBA uses block_size=64 and top_k=2. For each query block and head,
 the query's own block is always selected, plus the best-scoring remote block.
 The selected two blocks are attended at token level.
@@ -30,7 +30,7 @@ META_ROOT = "/zhangliqiang/clip/copyfolder/vlm0/pdg_data/meta"
 CODE_ROOT = "/zhangliqiang/clip/copyfolder/vlm0/genchangename"
 MODEL_NAME = "allenai/longformer-base-4096"
 OUTPUT_DIR = "./mlg_uaf_longformer_moba_2048"
-MAX_CODE_LENGTH = 2048
+MAX_CODE_LENGTH = 4096
 BLOCK_SIZE, TOP_K = 64, 2
 NUM_LONGFORMER_LAYERS, NUM_MOBA_LAYERS = 6, 4
 BATCH_SIZE, EPOCHS, LR = 2, 15, 2e-5
