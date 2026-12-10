@@ -34,7 +34,7 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms
 from torchvision.models import vit_b_16, ViT_B_16_Weights
-from transformers import AutoTokenizer, LongformerModel
+from transformers import AutoTokenizer, AutoModel, AutoConfig, LongformerModel
 from sklearn.metrics import (
     accuracy_score,
     precision_score,
@@ -65,6 +65,7 @@ PRED_CSV_TPL = os.path.join(OUTPUT_DIR, "val_pred_arch{arch_id}.csv")
 # ============================================================
 # Hyperparameters
 # ============================================================
+CODEBERT_NAME = "microsoft/codebert-base"
 LONGFORMER_NAME = "allenai/longformer-base-4096"
 NUM_CLASSES = 2
 PROJECTION_DIM = 512
@@ -101,7 +102,12 @@ parser.add_argument(
 parser.add_argument(
     "--local-longformer",
     default="",
-    help="Optional local Longformer model/tokenizer directory"
+    help="Optional local Longformer model directory"
+)
+parser.add_argument(
+    "--local-codebert",
+    default="",
+    help="Optional local CodeBERT model/tokenizer directory"
 )
 args = parser.parse_args()
 
@@ -329,14 +335,37 @@ class MoBABlockAttention(nn.Module):
             ~valid_key_blocks.unsqueeze(1), torch.finfo(routing_scores.dtype).min
         )
 
-        # Select at most Top-K valid K/V blocks for every query block.
+        # Top-K=2 means: always include the local block plus the best
+        # valid remote block. This guarantees local attention is retained.
         valid_counts = valid_key_blocks.sum(dim=-1)
         if torch.any(valid_counts == 0):
             raise ValueError("Each sequence must contain at least one valid token")
-        actual_top_k = min(self.top_k, num_blocks)
-        selected_indices = torch.topk(
-            routing_scores, k=actual_top_k, dim=-1
-        ).indices
+
+        block_ids = torch.arange(num_blocks, device=x.device)
+        local_ids = block_ids.view(1, num_blocks, 1).expand(batch_size, -1, -1)
+
+        if self.top_k == 1 or num_blocks == 1:
+            selected_indices = local_ids
+            actual_top_k = 1
+        else:
+            remote_scores = routing_scores.clone()
+            remote_scores.scatter_(
+                2, local_ids,
+                torch.finfo(remote_scores.dtype).min
+            )
+            remote_scores = remote_scores.masked_fill(
+                ~valid_key_blocks.unsqueeze(1),
+                torch.finfo(remote_scores.dtype).min
+            )
+            remote_ids = remote_scores.argmax(dim=-1, keepdim=True)
+            has_remote = valid_counts > 1
+            remote_ids = torch.where(
+                has_remote.view(batch_size, 1, 1),
+                remote_ids,
+                local_ids
+            )
+            selected_indices = torch.cat([local_ids, remote_ids], dim=-1)
+            actual_top_k = 2
 
         batch_indices = torch.arange(
             batch_size, device=x.device
@@ -470,6 +499,119 @@ class MixedAttentionStack(nn.Module):
 
 
 # ============================================================
+# CodeBERT embeddings + Longformer + MoBA text encoder
+# ============================================================
+class CodeBERTLongformerMoBAEncoder(nn.Module):
+    """
+    Uses CodeBERT's pretrained word-embedding matrix only (not its
+    Transformer encoder), then applies the requested Longformer layers
+    and subsequent MoBA/static-sliding layers.
+
+    Longformer supplies positional embeddings and 4096-token positional
+    capacity. The CodeBERT tokenizer and word-embedding vocabulary are
+    kept paired.
+    """
+    def __init__(self, codebert_name, longformer_name, layer_spec, dropout=0.1):
+        super().__init__()
+        self.layer_spec = list(layer_spec)
+        self.num_longformer_layers = 0
+        for layer_type in self.layer_spec:
+            if layer_type == "longformer":
+                self.num_longformer_layers += 1
+            else:
+                break
+
+        # Load only the pretrained CodeBERT token embedding weights.
+        codebert = AutoModel.from_pretrained(codebert_name)
+        if not hasattr(codebert, "embeddings") or not hasattr(
+            codebert.embeddings, "word_embeddings"
+        ):
+            raise RuntimeError(
+                "The selected CodeBERT model does not expose "
+                "embeddings.word_embeddings."
+            )
+        codebert_weight = codebert.embeddings.word_embeddings.weight.detach().clone()
+        self.code_embedding = nn.Embedding.from_pretrained(
+            codebert_weight, freeze=False
+        )
+        del codebert
+
+        # Build a Longformer with exactly the number of Longformer layers
+        # required by this ablation. For pure-MoBA variants, retain one
+        # Longformer embedding module but skip its Transformer layer.
+        config = AutoConfig.from_pretrained(longformer_name)
+        if config.hidden_size != codebert_weight.shape[1]:
+            raise ValueError(
+                f"CodeBERT hidden size {codebert_weight.shape[1]} does not "
+                f"match Longformer hidden size {config.hidden_size}."
+            )
+        if config.vocab_size != codebert_weight.shape[0]:
+            raise ValueError(
+                f"CodeBERT vocabulary size {codebert_weight.shape[0]} does not "
+                f"match Longformer vocabulary size {config.vocab_size}."
+            )
+
+        loaded_layer_count = max(1, self.num_longformer_layers)
+        config.num_hidden_layers = loaded_layer_count
+        config.attention_window = [SLIDING_WINDOW_SIZE] * loaded_layer_count
+        self.longformer = LongformerModel.from_pretrained(
+            longformer_name,
+            config=config,
+            add_pooling_layer=False
+        )
+        self.hidden_size = config.hidden_size
+
+        # Layers after the Longformer prefix are implemented explicitly.
+        self.extra_layers = nn.ModuleList()
+        self.extra_norms = nn.ModuleList()
+        for layer_type in self.layer_spec[self.num_longformer_layers:]:
+            if layer_type == "moba":
+                layer = MoBABlockAttention(
+                    self.hidden_size,
+                    block_size=MOBA_BLOCK_SIZE,
+                    top_k=MOBA_TOP_K,
+                    dropout=dropout
+                )
+            elif layer_type == "sliding":
+                layer = StaticSlidingAttention(
+                    self.hidden_size,
+                    window_size=SLIDING_WINDOW_SIZE,
+                    dropout=dropout
+                )
+            else:
+                raise ValueError(
+                    f"Unsupported layer type after Longformer prefix: {layer_type}"
+                )
+            self.extra_layers.append(layer)
+            self.extra_norms.append(nn.LayerNorm(self.hidden_size))
+
+    def forward(self, input_ids, attention_mask):
+        # CodeBERT token embeddings are passed as inputs_embeds.
+        token_embeddings = self.code_embedding(input_ids)
+
+        if self.num_longformer_layers > 0:
+            outputs = self.longformer(
+                inputs_embeds=token_embeddings,
+                attention_mask=attention_mask,
+                output_hidden_states=False,
+                return_dict=True
+            )
+            hidden = outputs.last_hidden_state
+        else:
+            # Use Longformer's learned positional embeddings and embedding
+            # normalization, while skipping its Transformer encoder layers.
+            hidden = self.longformer.embeddings(
+                inputs_embeds=token_embeddings
+            )
+
+        for layer, norm in zip(self.extra_layers, self.extra_norms):
+            hidden = norm(hidden + layer(hidden, attention_mask))
+            hidden = hidden * attention_mask.unsqueeze(-1).to(hidden.dtype)
+
+        return hidden
+
+
+# ============================================================
 # Main Switchable Ablation Model
 # ============================================================
 class AblationMLGUAF(nn.Module):
@@ -477,6 +619,7 @@ class AblationMLGUAF(nn.Module):
         self,
         arch_id,
         longformer_name=LONGFORMER_NAME,
+        codebert_name=CODEBERT_NAME,
         projection_dim=PROJECTION_DIM,
         dropout=DROPOUT,
         pretrained_vit=True
@@ -544,10 +687,14 @@ class AblationMLGUAF(nn.Module):
             self.vit = None
             self.image_projection = None
 
-        # Code backbone
-        self.backbone = LongformerModel.from_pretrained(longformer_name)
-        self.hidden_size = self.backbone.config.hidden_size
-        self.mixed_attn_stack = MixedAttentionStack(self.hidden_size, spec, dropout=0.1)
+        # Text backbone: CodeBERT token embeddings -> Longformer -> MoBA.
+        self.text_encoder = CodeBERTLongformerMoBAEncoder(
+            codebert_name=codebert_name,
+            longformer_name=longformer_name,
+            layer_spec=spec,
+            dropout=0.1
+        )
+        self.hidden_size = self.text_encoder.hidden_size
 
         self.code_projection = nn.Sequential(
             nn.Linear(self.hidden_size, projection_dim),
@@ -579,13 +726,7 @@ class AblationMLGUAF(nn.Module):
                 self.alias_head = None
 
     def forward(self, images, input_ids, attention_mask):
-        outputs = self.backbone(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            output_hidden_states=True
-        )
-        hs = outputs.hidden_states
-        code_seq = self.mixed_attn_stack(hs[0], hs, attention_mask)
+        code_seq = self.text_encoder(input_ids, attention_mask)
 
         # masked mean pooling
         mask = attention_mask.unsqueeze(-1).to(code_seq.dtype)
@@ -717,6 +858,7 @@ def save_predictions(model, loader, csv_path):
 def main():
     arch_id = args.arch_id
     longformer_name = args.local_longformer.strip() or LONGFORMER_NAME
+    codebert_name = args.local_codebert.strip() or CODEBERT_NAME
     ckpt_path = BEST_CKPT_TPL.format(arch_id=arch_id)
     pred_csv_path = PRED_CSV_TPL.format(arch_id=arch_id)
 
@@ -738,9 +880,12 @@ def main():
     logger.info("Device: %s", DEVICE)
     logger.info("Label convention: 0=UAF, 1=Non-UAF")
     logger.info("Max code length: %d tokens", MAX_CODE_LENGTH)
+    logger.info("Text encoder: CodeBERT embeddings + Longformer + MoBA")
     logger.info("MoBA configuration: block_size=%d, top_k=%d", MOBA_BLOCK_SIZE, MOBA_TOP_K)
 
-    tokenizer = AutoTokenizer.from_pretrained(longformer_name)
+    tokenizer = AutoTokenizer.from_pretrained(codebert_name)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
     train_dataset = UAFMultimodalDataset(
         IMG_ROOT, META_ROOT, CODE_ROOT, True, tokenizer, IMAGE_TRANSFORM
     )
@@ -755,7 +900,11 @@ def main():
         val_dataset, batch_size=BATCH_SIZE, shuffle=False,
         num_workers=NUM_WORKERS, pin_memory=torch.cuda.is_available()
     )
-    model = AblationMLGUAF(arch_id=arch_id, longformer_name=longformer_name).to(DEVICE)
+    model = AblationMLGUAF(
+        arch_id=arch_id,
+        longformer_name=longformer_name,
+        codebert_name=codebert_name
+    ).to(DEVICE)
     criterion = nn.CrossEntropyLoss()
     optimizer = optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
 
