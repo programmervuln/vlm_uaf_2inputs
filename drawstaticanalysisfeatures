@@ -143,7 +143,7 @@ def find_variable_definitions(code_lines):
     defined_vars = set()
     defined_lines = []
 
-    \  # Regex patterns for variable and struct definitions (FIXED: removed stray backslash)
+    # Regex patterns for variable and struct definitions (FIXED: removed stray backslash)
     variable_pattern = re.compile(
         r'\b(?:int|float|double|char|void|long|short|unsigned|signed)\s+(\*?\s*\w+)(\s*=\s*[^;]*)?;?'
     )
@@ -152,16 +152,16 @@ def find_variable_definitions(code_lines):
     for line_num, line in enumerate(code_lines, 1):
         stripped_line = line.strip()
 
-        \  # Match basic variable definitions (FIXED: removed stray backslash)
+        # Match basic variable definitions
         var_matches = variable_pattern.findall(stripped_line)
         if var_matches:
             defined_lines.append((line_num, stripped_line))
             for match in var_matches:
                 var_name = match[0].strip().replace('*',
-                                                    '').strip()  \  # Remove pointer symbols (FIXED: removed backslash)
+                                                    '').strip()  # Remove pointer symbols
                 defined_vars.add(var_name)
 
-        \  # Match struct definitions (FIXED: removed stray backslash)
+        # Match struct definitions
         struct_matches = struct_pattern.findall(stripped_line)
         if struct_matches:
             defined_lines.append((line_num, stripped_line))
@@ -281,42 +281,42 @@ def extract_malloc_calls(code_string):
     return processes, variables
 
 
-def extract_use_features(code):
-    """
-    Extract memory usage features (variable accesses) from code.
-    Args:
-        code (str): C code (single line or multi-line)
-    Returns:
-        list: Formatted use operation strings (e.g., "use ptr (line 5)")
+def extract_use_features_for_statement(statement, sequence_position, variable_id_map, next_id):
+    """Extract use operations from one DFS-expanded statement.
+
+    variable_id_map is shared across the complete execution sequence so the
+    same identifier keeps the same data ID across function boundaries.
     """
     use_features = []
-    variable_id_map = {}
-    next_id = 1
-
-    # Regex patterns for variable usage (assignment, access, array access)
     use_patterns = [
-        r'([a-zA-Z_]\w*)\s*=\s*.+;',  # Variable assignment (lhs)
-        r'\w+\s*\(\s*&?([a-zA-Z_]\w*)\s*\);',  # Function argument (variable)
-        r'([a-zA-Z_]\w*)\s*\[\s*.+\s*\]',  # Array access
-        r'->([a-zA-Z_]\w*)',  # Pointer struct member access
-        r'\.([a-zA-Z_]\w*)'  # Struct member access
+        r'([a-zA-Z_]\w*)\s*=\s*.+;',
+        r'\w+\s*\(\s*&?([a-zA-Z_]\w*)\s*\);',
+        r'([a-zA-Z_]\w*)\s*\[\s*.+\s*\]',
+        r'->([a-zA-Z_]\w*)',
+        r'\.([a-zA-Z_]\w*)'
     ]
 
+    for pattern in use_patterns:
+        for var_name in re.findall(pattern, statement):
+            if var_name and var_name not in unwanted_keywords:
+                if var_name not in variable_id_map:
+                    variable_id_map[var_name] = f"data{next_id[0]}"
+                    next_id[0] += 1
+                feature = f"use {variable_id_map[var_name]} (line {sequence_position})"
+                if feature not in use_features:
+                    use_features.append(feature)
+    return use_features
+
+
+def extract_use_features(code):
+    """Backward-compatible wrapper for extracting uses from a code block."""
+    variable_id_map = {}
+    next_id = [1]
+    use_features = []
     for line_num, line in enumerate(code.splitlines(), 1):
-        stripped_line = line.strip()
-        if not stripped_line or stripped_line.startswith(('#', '//')):
-            continue
-
-        # Check all usage patterns
-        for pattern in use_patterns:
-            matches = re.findall(pattern, stripped_line)
-            for var_name in matches:
-                if var_name and var_name not in unwanted_keywords:
-                    if var_name not in variable_id_map:
-                        variable_id_map[var_name] = f"data{next_id}"
-                        next_id += 1
-                    use_features.append(f"use {variable_id_map[var_name]} (line {line_num})")
-
+        use_features.extend(
+            extract_use_features_for_statement(line, line_num, variable_id_map, next_id)
+        )
     return use_features
 
 
@@ -542,6 +542,46 @@ def extract_uaf_features(use_lines):
     return uaf_features
 
 
+
+def extract_features_from_execution_sequence(execution_sequence):
+    """Extract malloc/free/use/copy/alias features ONLY from the DFS sequence."""
+    used_varlist = []
+    shared_use_ids = {}
+    next_use_id = [1]
+
+    for sequence_position, sequence_line in enumerate(execution_sequence, 1):
+        # A sequence entry can contain one or more statements. Split it while
+        # preserving statement order; braces alone are not memory operations.
+        statements = split_c_code_by_semicolon_and_braces(sequence_line)
+        for stmt in statements:
+            stmt = stmt.strip()
+            if not stmt or stmt in {"{", "}"}:
+                continue
+
+            malloc_processes, malloc_vars = extract_malloc_calls(stmt)
+            for proc, var in zip(malloc_processes, malloc_vars):
+                used_varlist.append(f"{proc} {var}")
+
+            free_op = analyze_free_statement(stmt)
+            if free_op:
+                used_varlist.append(free_op)
+
+            used_varlist.extend(
+                extract_use_features_for_statement(
+                    stmt, sequence_position, shared_use_ids, next_use_id
+                )
+            )
+
+            copy_alias_features = extract_data_copy_features(stmt, unwanted_keywords)
+            # Preserve the DFS sequence position in the feature annotation.
+            copy_alias_features = [
+                re.sub(r"\(line \d+\)", f"(line {sequence_position})", item)
+                for item in copy_alias_features
+            ]
+            used_varlist.extend(copy_alias_features)
+
+    return used_varlist
+
 def main():
     """
     Main workflow (ORIGINAL + minor update for alias detection):
@@ -611,32 +651,10 @@ def main():
         # Step 4: Find variable/struct definitions (ORIGINAL)
         defined_vars, _ = read_file_and_find_definitions(filtered_code)
 
-        # Step 5: Extract memory operations (malloc/use/free/copy/alias) (UPDATED)
-        used_varlist = []
-        # Split code into statements for line-by-line analysis (ORIGINAL)
-        statements = split_c_code_by_semicolon_and_braces(filtered_code)
-
-        for stmt in statements:
-            if not stmt:
-                continue
-
-            # Extract malloc calls (ORIGINAL)
-            malloc_processes, malloc_vars = extract_malloc_calls(stmt)
-            for proc, var in zip(malloc_processes, malloc_vars):
-                used_varlist.append(f"{proc} {var}")
-
-            # Extract free calls (ORIGINAL)
-            free_op = analyze_free_statement(stmt)
-            if free_op:
-                used_varlist.append(free_op)
-
-            # Extract use features (ORIGINAL)
-            use_features = extract_use_features(stmt)
-            used_varlist.extend(use_features)
-
-            # Extract data copy/alias features (UPDATED: pass unwanted_keywords)
-            copy_alias_features = extract_data_copy_features(stmt, unwanted_keywords)
-            used_varlist.extend(copy_alias_features)
+        # Step 5: Extract memory operations ONLY from the DFS-expanded sequence.
+        # Do not scan filtered_code here: that would reintroduce functions that
+        # are outside the extracted execution sequence and lose DFS ordering.
+        used_varlist = extract_features_from_execution_sequence(execution_sequence)
 
         # Step 6: Print extracted features (ORIGINAL)
         print("\nExtracted Memory Operations & Features:")
