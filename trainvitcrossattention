@@ -1,0 +1,640 @@
+# -*- coding: utf-8 -*-
+"""
+UAF-only multimodal training:
+ViT + Bidirectional Cross-Attention + CodeBERT + MLP Fusion.
+
+Data conventions preserved from the supplied program:
+  image: IMG_ROOT/uaf/<image filename from train.txt or val.txt>
+  code:  CODE_ROOT/<image filename with 'gen' removed and .jpg -> .c>
+  split: META_ROOT/train.txt and META_ROOT/val.txt
+  label: 0 = UAF, 1 = Non-UAF
+
+The model receives image pixels, source-code token IDs and attention masks.
+Ground-truth labels are used only for loss and evaluation.
+"""
+
+import os
+import random
+import logging
+import argparse
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from PIL import Image
+from tqdm import tqdm
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+from torchvision import transforms
+from torchvision.models import vit_b_16, ViT_B_16_Weights
+from transformers import AutoTokenizer, AutoModel
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    confusion_matrix,
+)
+
+
+# ============================================================
+# 1. Paths and configuration (same defaults as supplied file)
+# ============================================================
+
+IMG_ROOT = "/zhangliqiang/clip/copyfolder/vlm0/pdg_data/images"
+META_ROOT = "/zhangliqiang/clip/copyfolder/vlm0/pdg_data/meta"
+CODE_ROOT = "/zhangliqiang/clip/copyfolder/vlm0/genchangename"
+
+OUTPUT_DIR = "./uaf_vit_cross_attention_codebert"
+BEST_CKPT = os.path.join(OUTPUT_DIR, "best_vit_cross_attention_codebert.pth")
+PRED_CSV = os.path.join(OUTPUT_DIR, "validation_predictions.csv")
+HISTORY_CSV = os.path.join(OUTPUT_DIR, "training_history.csv")
+
+CODEBERT_NAME = "microsoft/codebert-base"
+NUM_CLASSES = 2
+HIDDEN_DIM = 768
+PROJECTION_DIM = 512
+MAX_CODE_LENGTH = 512
+
+BATCH_SIZE = 2
+EPOCHS = 15
+LR = 2e-5
+WEIGHT_DECAY = 1e-4
+DROPOUT = 0.3
+PATIENCE = 4
+SEED = 42
+NUM_WORKERS = 0
+CROSS_ATTENTION_HEADS = 8
+
+
+# ============================================================
+# 2. Arguments
+# ============================================================
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--eval-only", action="store_true")
+    parser.add_argument("--local-codebert", default="")
+    parser.add_argument("--img-root", default=IMG_ROOT)
+    parser.add_argument("--meta-root", default=META_ROOT)
+    parser.add_argument("--code-root", default=CODE_ROOT)
+    parser.add_argument("--output-dir", default=OUTPUT_DIR)
+    parser.add_argument("--epochs", type=int, default=EPOCHS)
+    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    parser.add_argument("--max-code-length", type=int, default=MAX_CODE_LENGTH)
+    parser.add_argument("--lr", type=float, default=LR)
+    parser.add_argument("--num-workers", type=int, default=NUM_WORKERS)
+    parser.add_argument("--no-pretrained-vit", action="store_true")
+    parser.add_argument("--no-amp", action="store_true",
+                        help="Disable mixed precision on CUDA")
+    return parser.parse_args()
+
+
+args = parse_args()
+OUTPUT_DIR = args.output_dir
+BEST_CKPT = os.path.join(OUTPUT_DIR, "best_vit_cross_attention_codebert.pth")
+PRED_CSV = os.path.join(OUTPUT_DIR, "validation_predictions.csv")
+HISTORY_CSV = os.path.join(OUTPUT_DIR, "training_history.csv")
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger("uaf_vit_cross_attention")
+
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED)
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+USE_AMP = torch.cuda.is_available() and not args.no_amp
+
+
+# ============================================================
+# 3. Labels and dataset
+# ============================================================
+
+def resolve_label(image_name):
+    # Preserve the supplied program's label convention.
+    if "-0-" in image_name:
+        return 0  # UAF: positive class
+    if "-1-" in image_name:
+        return 1  # Non-UAF
+    return None
+
+
+class UAFMultimodalDataset(Dataset):
+    def __init__(
+        self, img_root, meta_root, code_root, is_train,
+        tokenizer, transform, max_length
+    ):
+        self.img_paths = []
+        self.code_paths = []
+        self.labels = []
+        self.image_names = []
+        self.sample_ids = []
+
+        self.tokenizer = tokenizer
+        self.transform = transform
+        self.max_length = max_length
+
+        split_name = "train.txt" if is_train else "val.txt"
+        split_file = os.path.join(meta_root, split_name)
+        if not os.path.isfile(split_file):
+            raise FileNotFoundError(f"Split file not found: {split_file}")
+
+        missing_images = 0
+        missing_codes = 0
+
+        with open(split_file, "r", encoding="utf-8", errors="ignore") as f:
+            for line_no, line in enumerate(f, start=1):
+                line = line.strip()
+                if not line:
+                    continue
+
+                image_name = line.split(",")[0].strip()
+                label = resolve_label(image_name)
+                if label is None:
+                    logger.warning(
+                        "Unknown label pattern at %s:%d: %s",
+                        split_file, line_no, image_name
+                    )
+                    continue
+
+                image_path = os.path.join(img_root, "uaf", image_name)
+                code_name = image_name.replace("gen", "").replace(".jpg", ".c")
+                code_path = os.path.join(code_root, code_name)
+
+                if not os.path.isfile(image_path):
+                    missing_images += 1
+                    logger.warning("Image missing: %s", image_path)
+                    continue
+                if not os.path.isfile(code_path):
+                    missing_codes += 1
+                    logger.warning("Code missing: %s", code_path)
+                    continue
+
+                self.img_paths.append(image_path)
+                self.code_paths.append(code_path)
+                self.labels.append(label)
+                self.image_names.append(image_name)
+                self.sample_ids.append(len(self.sample_ids) + 1)
+
+        if not self.labels:
+            raise ValueError(
+                f"No valid image/code pairs in {split_file}. "
+                "Check paths, filenames and image-to-code mapping."
+            )
+
+        logger.info(
+            "%s set: %d samples | UAF=%d | Non-UAF=%d | "
+            "missing images=%d | missing code=%d",
+            "Train" if is_train else "Validation",
+            len(self.labels),
+            sum(x == 0 for x in self.labels),
+            sum(x == 1 for x in self.labels),
+            missing_images,
+            missing_codes,
+        )
+
+    def __len__(self):
+        return len(self.labels)
+
+    def __getitem__(self, idx):
+        with Image.open(self.img_paths[idx]) as im:
+            image = self.transform(im.convert("RGB"))
+
+        with open(self.code_paths[idx], "r", encoding="utf-8", errors="ignore") as f:
+            code_text = f.read()
+
+        encoded = self.tokenizer(
+            code_text,
+            padding="max_length",
+            truncation=True,
+            max_length=self.max_length,
+            return_tensors="pt",
+        )
+
+        return {
+            "image": image,
+            "input_ids": encoded["input_ids"].squeeze(0),
+            "attention_mask": encoded["attention_mask"].squeeze(0),
+            "label": torch.tensor(self.labels[idx], dtype=torch.long),
+            "sample_id": self.sample_ids[idx],
+            "image_name": self.image_names[idx],
+        }
+
+
+IMAGE_TRANSFORM = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.ToTensor(),
+    transforms.Normalize(
+        mean=(0.485, 0.456, 0.406),
+        std=(0.229, 0.224, 0.225),
+    ),
+])
+
+
+# ============================================================
+# 4. ViT + bidirectional cross-attention + CodeBERT + MLP
+# ============================================================
+
+class BidirectionalCrossAttention(nn.Module):
+    """
+    Image tokens query code tokens, and code tokens query image tokens.
+    Padding positions in the code sequence are excluded as attention keys.
+    """
+    def __init__(self, hidden_dim=HIDDEN_DIM, num_heads=CROSS_ATTENTION_HEADS,
+                 dropout=DROPOUT):
+        super().__init__()
+        self.image_to_code = nn.MultiheadAttention(
+            hidden_dim, num_heads, dropout=dropout, batch_first=True
+        )
+        self.code_to_image = nn.MultiheadAttention(
+            hidden_dim, num_heads, dropout=dropout, batch_first=True
+        )
+        self.image_norm = nn.LayerNorm(hidden_dim)
+        self.code_norm = nn.LayerNorm(hidden_dim)
+        self.image_dropout = nn.Dropout(dropout)
+        self.code_dropout = nn.Dropout(dropout)
+
+    def forward(self, image_tokens, code_tokens, code_mask):
+        # True in key_padding_mask means "ignore this code token".
+        code_padding_mask = ~code_mask.bool()
+
+        image_context, _ = self.image_to_code(
+            query=image_tokens,
+            key=code_tokens,
+            value=code_tokens,
+            key_padding_mask=code_padding_mask,
+            need_weights=False,
+        )
+        code_context, _ = self.code_to_image(
+            query=code_tokens,
+            key=image_tokens,
+            value=image_tokens,
+            need_weights=False,
+        )
+
+        image_tokens = self.image_norm(
+            image_tokens + self.image_dropout(image_context)
+        )
+        code_tokens = self.code_norm(
+            code_tokens + self.code_dropout(code_context)
+        )
+        return image_tokens, code_tokens
+
+
+class ViTCrossAttentionCodeBERT(nn.Module):
+    def __init__(
+        self,
+        codebert_name=CODEBERT_NAME,
+        projection_dim=PROJECTION_DIM,
+        dropout=DROPOUT,
+        pretrained_vit=True,
+    ):
+        super().__init__()
+
+        weights = ViT_B_16_Weights.DEFAULT if pretrained_vit else None
+        self.vit = vit_b_16(weights=weights)
+        self.vit.heads = nn.Identity()
+
+        self.codebert = AutoModel.from_pretrained(codebert_name)
+        code_hidden = self.codebert.config.hidden_size
+        vit_hidden = self.vit.hidden_dim
+
+        if vit_hidden != code_hidden:
+            raise ValueError(
+                f"ViT hidden size ({vit_hidden}) and CodeBERT hidden size "
+                f"({code_hidden}) must match for cross-attention."
+            )
+
+        self.cross_attention = BidirectionalCrossAttention(
+            hidden_dim=vit_hidden,
+            num_heads=CROSS_ATTENTION_HEADS,
+            dropout=dropout,
+        )
+
+        self.image_projection = nn.Sequential(
+            nn.Linear(vit_hidden, projection_dim),
+            nn.LayerNorm(projection_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+        self.code_projection = nn.Sequential(
+            nn.Linear(code_hidden, projection_dim),
+            nn.LayerNorm(projection_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+
+        self.fusion_mlp = nn.Sequential(
+            nn.Linear(projection_dim * 2, 512),
+            nn.LayerNorm(512),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(512, 256),
+            nn.LayerNorm(256),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(256, NUM_CLASSES),
+        )
+
+    def _get_vit_tokens(self, images):
+        # torchvision ViT forward() normally returns only CLS classification.
+        # This extracts the complete sequence (CLS + 196 patch tokens).
+        x = self.vit._process_input(images)
+        batch_class_token = self.vit.class_token.expand(x.shape[0], -1, -1)
+        x = torch.cat([batch_class_token, x], dim=1)
+        x = self.vit.encoder(x)
+        return x
+
+    def forward(self, images, input_ids, attention_mask):
+        image_tokens = self._get_vit_tokens(images)  # [B, 197, 768]
+
+        code_outputs = self.codebert(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+        )
+        code_tokens = code_outputs.last_hidden_state  # [B, L, 768]
+
+        image_tokens, code_tokens = self.cross_attention(
+            image_tokens, code_tokens, attention_mask
+        )
+
+        # Mean-pool all image tokens.
+        image_raw = image_tokens.mean(dim=1)
+
+        # Masked mean-pooling: padding tokens do not contribute.
+        mask = attention_mask.unsqueeze(-1).to(code_tokens.dtype)
+        code_raw = (code_tokens * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1.0)
+
+        image_feature = self.image_projection(image_raw)
+        code_feature = self.code_projection(code_raw)
+
+        fused = torch.cat([image_feature, code_feature], dim=1)
+        return self.fusion_mlp(fused)
+
+
+# ============================================================
+# 5. Metrics: class 0 (UAF) is treated as the positive class
+# ============================================================
+
+def calculate_metrics(y_true, y_pred):
+    return {
+        "accuracy": accuracy_score(y_true, y_pred),
+        "precision": precision_score(
+            y_true, y_pred, pos_label=0, average="binary", zero_division=0
+        ),
+        "recall": recall_score(
+            y_true, y_pred, pos_label=0, average="binary", zero_division=0
+        ),
+        "f1": f1_score(
+            y_true, y_pred, pos_label=0, average="binary", zero_division=0
+        ),
+        "macro_f1": f1_score(
+            y_true, y_pred, average="macro", zero_division=0
+        ),
+    }
+
+
+def run_epoch(model, loader, criterion, optimizer=None, desc=""):
+    training = optimizer is not None
+    model.train(training)
+
+    total_loss = 0.0
+    total_seen = 0
+    y_true, y_pred = [], []
+
+    scaler = run_epoch.scaler
+    pbar = tqdm(loader, desc=desc, dynamic_ncols=True, leave=True)
+
+    with torch.set_grad_enabled(training):
+        for batch in pbar:
+            images = batch["image"].to(DEVICE, non_blocking=True)
+            input_ids = batch["input_ids"].to(DEVICE, non_blocking=True)
+            attention_mask = batch["attention_mask"].to(DEVICE, non_blocking=True)
+            labels = batch["label"].to(DEVICE, non_blocking=True)
+
+            if training:
+                optimizer.zero_grad(set_to_none=True)
+
+            with torch.cuda.amp.autocast(enabled=USE_AMP):
+                logits = model(images, input_ids, attention_mask)
+                loss = criterion(logits, labels)
+
+            if training:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scaler.step(optimizer)
+                scaler.update()
+
+            batch_size = labels.size(0)
+            total_loss += loss.item() * batch_size
+            total_seen += batch_size
+
+            preds = logits.argmax(dim=1)
+            y_true.extend(labels.detach().cpu().tolist())
+            y_pred.extend(preds.detach().cpu().tolist())
+
+            # Cumulative metrics are refreshed after every batch.
+            live = calculate_metrics(y_true, y_pred)
+            pbar.set_postfix({
+                "loss": f"{loss.item():.4f}",
+                "acc": f"{live['accuracy']:.3f}",
+                "P(UAF)": f"{live['precision']:.3f}",
+                "R(UAF)": f"{live['recall']:.3f}",
+                "F1(UAF)": f"{live['f1']:.3f}",
+            })
+
+    metrics = calculate_metrics(y_true, y_pred)
+    metrics["loss"] = total_loss / max(1, total_seen)
+    return metrics
+
+
+run_epoch.scaler = torch.cuda.amp.GradScaler(enabled=USE_AMP)
+
+
+# ============================================================
+# 6. Save validation predictions
+# ============================================================
+
+def save_predictions(model, loader):
+    model.eval()
+    rows = []
+
+    with torch.no_grad():
+        for batch in tqdm(loader, desc="Export predictions", dynamic_ncols=True):
+            images = batch["image"].to(DEVICE, non_blocking=True)
+            input_ids = batch["input_ids"].to(DEVICE, non_blocking=True)
+            attention_mask = batch["attention_mask"].to(DEVICE, non_blocking=True)
+
+            with torch.cuda.amp.autocast(enabled=USE_AMP):
+                logits = model(images, input_ids, attention_mask)
+
+            probabilities = torch.softmax(logits.float(), dim=1).cpu().numpy()
+            predictions = probabilities.argmax(axis=1)
+
+            for i, prediction in enumerate(predictions):
+                true_label = int(batch["label"][i])
+                rows.append({
+                    "sample_id": int(batch["sample_id"][i]),
+                    "image_name": batch["image_name"][i],
+                    "ground_truth": true_label,
+                    "ground_truth_name": "UAF" if true_label == 0 else "Non-UAF",
+                    "prediction": int(prediction),
+                    "prediction_name": "UAF" if prediction == 0 else "Non-UAF",
+                    "prob_uaf": float(probabilities[i, 0]),
+                    "prob_non_uaf": float(probabilities[i, 1]),
+                })
+
+    pd.DataFrame(rows).to_csv(PRED_CSV, index=False, encoding="utf-8-sig")
+    logger.info("Validation predictions saved: %s", PRED_CSV)
+
+
+# ============================================================
+# 7. Main
+# ============================================================
+
+def main():
+    codebert_name = args.local_codebert.strip() or CODEBERT_NAME
+
+    logger.info("Device: %s | AMP: %s", DEVICE, USE_AMP)
+    logger.info("Architecture: ViT + Bidirectional Cross-Attention + CodeBERT + MLP")
+    logger.info("Image root: %s/uaf", args.img_root)
+    logger.info("Metadata root: %s", args.meta_root)
+    logger.info("Code root: %s", args.code_root)
+    logger.info("Output root: %s", OUTPUT_DIR)
+    logger.info("Positive class for Precision/Recall/F1: label 0 (UAF)")
+
+    tokenizer = AutoTokenizer.from_pretrained(codebert_name)
+
+    train_dataset = UAFMultimodalDataset(
+        args.img_root, args.meta_root, args.code_root, True,
+        tokenizer, IMAGE_TRANSFORM, args.max_code_length
+    )
+    val_dataset = UAFMultimodalDataset(
+        args.img_root, args.meta_root, args.code_root, False,
+        tokenizer, IMAGE_TRANSFORM, args.max_code_length
+    )
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=args.num_workers,
+        pin_memory=torch.cuda.is_available(),
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=torch.cuda.is_available(),
+    )
+
+    model = ViTCrossAttentionCodeBERT(
+        codebert_name=codebert_name,
+        pretrained_vit=not args.no_pretrained_vit,
+    ).to(DEVICE)
+
+    criterion = nn.CrossEntropyLoss()
+    optimizer = optim.AdamW(
+        model.parameters(), lr=args.lr, weight_decay=WEIGHT_DECAY
+    )
+
+    if args.eval_only:
+        if not os.path.isfile(BEST_CKPT):
+            raise FileNotFoundError(f"Checkpoint not found: {BEST_CKPT}")
+        checkpoint = torch.load(BEST_CKPT, map_location=DEVICE)
+        model.load_state_dict(checkpoint["model_state"])
+        val_metrics = run_epoch(model, val_loader, criterion, desc="Validation")
+        logger.info("Evaluation metrics: %s", val_metrics)
+        save_predictions(model, val_loader)
+        return
+
+    best_f1 = -1.0
+    stale_epochs = 0
+    history = []
+
+    for epoch in range(args.epochs):
+        logger.info("=" * 90)
+        logger.info("Epoch %02d/%02d", epoch + 1, args.epochs)
+
+        train_metrics = run_epoch(
+            model, train_loader, criterion, optimizer,
+            desc=f"Train {epoch + 1}/{args.epochs}"
+        )
+        val_metrics = run_epoch(
+            model, val_loader, criterion, optimizer=None,
+            desc=f"Val   {epoch + 1}/{args.epochs}"
+        )
+
+        logger.info(
+            "TRAIN | loss=%.4f acc=%.4f precision(UAF)=%.4f "
+            "recall(UAF)=%.4f F1(UAF)=%.4f macro-F1=%.4f",
+            train_metrics["loss"], train_metrics["accuracy"],
+            train_metrics["precision"], train_metrics["recall"],
+            train_metrics["f1"], train_metrics["macro_f1"],
+        )
+        logger.info(
+            "VALID | loss=%.4f acc=%.4f precision(UAF)=%.4f "
+            "recall(UAF)=%.4f F1(UAF)=%.4f macro-F1=%.4f",
+            val_metrics["loss"], val_metrics["accuracy"],
+            val_metrics["precision"], val_metrics["recall"],
+            val_metrics["f1"], val_metrics["macro_f1"],
+        )
+
+        row = {"epoch": epoch + 1}
+        row.update({f"train_{k}": v for k, v in train_metrics.items()})
+        row.update({f"val_{k}": v for k, v in val_metrics.items()})
+        history.append(row)
+        pd.DataFrame(history).to_csv(HISTORY_CSV, index=False)
+
+        # Select checkpoint using validation UAF-positive F1.
+        if val_metrics["f1"] > best_f1:
+            best_f1 = val_metrics["f1"]
+            stale_epochs = 0
+            torch.save({
+                "model_state": model.state_dict(),
+                "epoch": epoch + 1,
+                "best_val_f1": best_f1,
+                "label_mapping": {"0": "UAF", "1": "Non-UAF"},
+                "architecture": "ViT-B/16 + Bidirectional Cross-Attention + CodeBERT + MLP",
+                "max_code_length": args.max_code_length,
+            }, BEST_CKPT)
+            logger.info("Best checkpoint saved: %s (UAF F1=%.4f)",
+                        BEST_CKPT, best_f1)
+        else:
+            stale_epochs += 1
+            logger.info("No validation F1 improvement (%d/%d)",
+                        stale_epochs, PATIENCE)
+            if stale_epochs >= PATIENCE:
+                logger.info("Early stopping.")
+                break
+
+    checkpoint = torch.load(BEST_CKPT, map_location=DEVICE)
+    model.load_state_dict(checkpoint["model_state"])
+    logger.info(
+        "Reloaded best checkpoint: epoch=%s, validation UAF F1=%.4f",
+        checkpoint.get("epoch"), checkpoint.get("best_val_f1", float("nan"))
+    )
+
+    final_metrics = run_epoch(model, val_loader, criterion, desc="Final validation")
+    logger.info("FINAL VALIDATION: %s", final_metrics)
+    save_predictions(model, val_loader)
+
+    logger.info("Training history: %s", HISTORY_CSV)
+    logger.info("Prediction file: %s", PRED_CSV)
+
+
+if __name__ == "__main__":
+    main()
