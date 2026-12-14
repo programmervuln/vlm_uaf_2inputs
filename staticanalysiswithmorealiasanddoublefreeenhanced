@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Enhanced rule-based C/C++ static memory-relation analyzer.
+
+Features
+--------
+Pointer propagation (8 categories):
+  direct_assignment, interprocedural_parameter, global_variable,
+  structure_field, pointer_to_pointer, type_cast, function_pointer,
+  container_mediated.
+
+Lifecycle events (6 categories):
+  double_free_candidate, reallocation, pointer_reassignment,
+  null_assignment, ownership_transfer_candidate, reference_count.
+
+Outputs per source file:
+  *_analysis.json, *_aliases.csv, *_lifecycle.csv, *_uaf_candidates.csv,
+  and optionally *_mlg.png.
+
+IMPORTANT: This is a lightweight, path-insensitive, rule-based candidate
+extractor. It is not a complete C/C++ parser, points-to analysis, symbolic
+execution engine, concurrency analysis, or vulnerability confirmation tool.
+"""
+from __future__ import annotations
+import argparse, csv, json, re
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from collections import defaultdict
+from typing import Optional
+
+C_EXTS = {'.c', '.h', '.cc', '.cpp', '.cxx', '.hpp', '.hh'}
+ALLOC_APIS = {'malloc','calloc','realloc','kmalloc','kzalloc','kcalloc','vmalloc','vzalloc','new'}
+FREE_APIS = {'free','kfree','kvfree','vfree','delete','delete[]'}
+REF_INC_APIS = {'refcount_inc','kref_get','get','incref','retain','object_get'}
+REF_DEC_APIS = {'refcount_dec','refcount_dec_and_test','kref_put','put','decref','release','object_put'}
+KEYWORDS = set('if else for while switch case return sizeof malloc calloc realloc free kmalloc kfree kvfree vfree new delete void char short int long float double signed unsigned const volatile static extern struct class enum typedef typename nullptr NULL true false this throw try catch namespace using va_start va_arg va_copy va_end'.split())
+IDENT = r'[A-Za-z_]\w*'
+
+@dataclass
+class Alias:
+    source: str; destination: str; relation: str; function: str; line: int; evidence: str
+    confidence: str = 'candidate_rule_match'
+
+@dataclass
+class Event:
+    event: str; variable: str; function: str; line: int; evidence: str
+    object_group: str = ''; status: str = 'candidate'
+
+@dataclass
+class Operation:
+    kind: str; variable: str; function: str; line: int; evidence: str
+
+
+def clean_source(s: str) -> str:
+    # Preserve line count while removing comments; keep strings masked.
+    s = re.sub(r'/\*.*?\*/', lambda m: '\n' * m.group(0).count('\n'), s, flags=re.S)
+    s = re.sub(r'//[^\n]*', '', s)
+    s = re.sub(r'"(?:\\.|[^"\\])*"', '""', s)
+    return re.sub(r"'(?:\\.|[^'\\])*'", "''", s)
+
+
+def split_args(s: str) -> list[str]:
+    out=[]; cur=[]; depth=0
+    for c in s:
+        if c==',' and depth==0:
+            x=''.join(cur).strip()
+            if x: out.append(x)
+            cur=[]; continue
+        cur.append(c)
+        if c in '([{<': depth+=1
+        elif c in ')]}>': depth=max(0,depth-1)
+    x=''.join(cur).strip()
+    if x: out.append(x)
+    return out
+
+
+def match_brace(s: str, pos: int) -> int:
+    depth=0
+    for i in range(pos,len(s)):
+        if s[i]=='{': depth+=1
+        elif s[i]=='}':
+            depth-=1
+            if depth==0: return i
+    return len(s)-1
+
+
+def parse_functions(s: str) -> list[dict]:
+    # Heuristic function-definition recognizer; handles common C/C++ signatures.
+    pat=re.compile(r'(?m)^\s*(?:template\s*<[^;{}]+>\s*)?[\w:~*&<>\s]+?\s+(' + IDENT + r'(?:\s*::\s*' + IDENT + r')*)\s*\(([^;{}]*)\)\s*(?:const\s*)?\{')
+    fs=[]
+    for m in pat.finditer(s):
+        op=s.find('{',m.start(),m.end()); end=match_brace(s,op)
+        rawname=m.group(1).replace(' ',''); params=split_args(m.group(2))
+        fs.append({'name':rawname.split('::')[-1],'qualified':rawname,'params':params,'variadic':any(x.strip()=='...' for x in params),'start':op+1,'end':end,'body':s[op+1:end]})
+    return fs
+
+
+def line_at(s: str, pos: int) -> int: return s.count('\n',0,pos)+1
+
+def param_name(p: str) -> Optional[str]:
+    p=re.sub(r'\[[^]]*\]','',p.strip())
+    if not p or p in {'void','...'}: return None
+    ids=[x for x in re.findall(IDENT,p) if x not in KEYWORDS]
+    return ids[-1] if ids else None
+
+def root_var(expr: str) -> Optional[str]:
+    expr=expr.strip()
+    expr=re.sub(r'^\(\s*(?:const\s+)?[\w:*&\s]+\)\s*','',expr)
+    m=re.match(r'&?\s*\*?\s*(' + IDENT + r')\b',expr)
+    return m.group(1) if m and m.group(1) not in KEYWORDS else None
+
+def add_alias(out, seen, src, dst, typ, fn, ln, evidence):
+    if not src or not dst or src==dst: return
+    k=(src,dst,typ,fn,ln)
+    if k not in seen:
+        seen.add(k); out.append(Alias(src,dst,typ,fn,ln,evidence))
+
+
+def find_global_ptrs(s: str, funcs: list[dict]) -> set[str]:
+    masked=list(s)
+    for f in funcs:
+        for i in range(f['start'],f['end']):
+            if masked[i]!='\n': masked[i]=' '
+    outside=''.join(masked); names=set()
+    for m in re.finditer(r'\b(?:[\w:]+\s+)+\*+\s*(' + IDENT + r')\s*(?:=|;)',outside): names.add(m.group(1))
+    return names
+
+
+def extract_aliases(s: str, funcs: list[dict]) -> list[Alias]:
+    out=[]; seen=set(); global_ptrs=find_global_ptrs(s,funcs)
+    byname={f['name']:f for f in funcs}
+    for f in funcs:
+        fn=f['name']; body=f['body']; base=line_at(s,f['start'])
+        for off,raw in enumerate(body.splitlines()):
+            ln=base+off; st=raw.strip()
+            if not st: continue
+            # Direct pointer assignment. Restrict RHS to a simple identifier.
+            m=re.search(r'\b(' + IDENT + r')\s*=\s*(' + IDENT + r')\s*;',st)
+            if m and m.group(1) not in KEYWORDS and m.group(2) not in KEYWORDS:
+                add_alias(out,seen,m.group(2),m.group(1),'direct_assignment',fn,ln,st)
+            # Type-cast assignment, including C-style and common C++ casts.
+            m=re.search(r'\b(' + IDENT + r')\s*=\s*(?:\(\s*[\w:\s]+\*\s*\)|(?:static_cast|reinterpret_cast|const_cast|dynamic_cast)\s*<[^>]*\*?>\s*\()\s*(' + IDENT + r')\s*\)?\s*;',st)
+            if m: add_alias(out,seen,m.group(2),m.group(1),'type_cast',fn,ln,st)
+            # Structure field write/read.
+            m=re.search(r'\b(' + IDENT + r')\s*(->|\.)\s*(' + IDENT + r')\s*=\s*&?(' + IDENT + r')\s*;',st)
+            if m:
+                obj,op,field,src=m.groups(); label=f'{obj}{op}{field}'
+                typ='container_mediated' if re.search(r'list|node|item|entry|container|data|next|prev|head|tail',label,re.I) else 'structure_field'
+                add_alias(out,seen,src,label,typ,fn,ln,st)
+            m=re.search(r'\b(' + IDENT + r')\s*=\s*(' + IDENT + r')\s*(->|\.)\s*(' + IDENT + r')\s*;',st)
+            if m:
+                dst,obj,op,field=m.groups(); label=f'{obj}{op}{field}'
+                typ='container_mediated' if re.search(r'list|node|item|entry|container|data|next|prev|head|tail',label,re.I) else 'structure_field'
+                add_alias(out,seen,label,dst,typ,fn,ln,st)
+            # Pointer-to-pointer patterns.
+            m=re.search(r'\b(' + IDENT + r')\s*=\s*&\s*(' + IDENT + r')\s*;',st)
+            if m: add_alias(out,seen,m.group(2),'&'+m.group(1),'pointer_to_pointer',fn,ln,st)
+            m=re.search(r'\*\s*(' + IDENT + r')\s*=\s*&?\s*(' + IDENT + r')\s*;',st)
+            if m: add_alias(out,seen,m.group(2),'*'+m.group(1),'pointer_to_pointer',fn,ln,st)
+            m=re.search(r'\b(' + IDENT + r')\s*=\s*\*\s*(' + IDENT + r')\s*;',st)
+            if m: add_alias(out,seen,'*'+m.group(2),m.group(1),'pointer_to_pointer',fn,ln,st)
+            # Function pointer declaration/assignment.
+            m=re.search(r'\(\s*\*\s*(' + IDENT + r')\s*\)\s*\([^)]*\)\s*=\s*&?\s*(' + IDENT + r')',st)
+            if m and m.group(2) not in {'NULL','nullptr','0'}: add_alias(out,seen,m.group(2),m.group(1),'function_pointer',fn,ln,st)
+            else:
+                m=re.search(r'\b((?:fp|func|callback|handler)\w*)\s*=\s*&?(' + IDENT + r')\s*;',st,re.I)
+                if m and m.group(2) not in {'NULL','nullptr','0'}: add_alias(out,seen,m.group(2),m.group(1),'function_pointer',fn,ln,st)
+            # Global pointer propagation.
+            for g in global_ptrs:
+                m=re.search(r'\b'+re.escape(g)+r'\s*=\s*&?('+IDENT+r')\s*;',st)
+                if m: add_alias(out,seen,m.group(1),'GLOBAL::'+g,'global_variable',fn,ln,st)
+                m=re.search(r'\b('+IDENT+r')\s*=\s*&?'+re.escape(g)+r'\s*;',st)
+                if m: add_alias(out,seen,'GLOBAL::'+g,m.group(1),'global_variable',fn,ln,st)
+            # Interprocedural actual-to-formal binding; only locally defined callees.
+            for callee,cf in byname.items():
+                if callee==fn: continue
+                cm=re.search(r'\b'+re.escape(callee)+r'\s*\((.*?)\)',st)
+                if not cm: continue
+                actuals=split_args(cm.group(1)); formals=[param_name(x) for x in cf['params'] if x.strip()!='...']
+                for a,p in zip(actuals,formals):
+                    v=root_var(a)
+                    if v and p: add_alias(out,seen,v,callee+'::'+p,'interprocedural_parameter',fn,ln,st)
+                if cf['variadic'] and len(actuals)>len(formals):
+                    for a in actuals[len(formals):]:
+                        v=root_var(a)
+                        if v: add_alias(out,seen,v,callee+'::...','variadic_argument',fn,ln,st)
+    return out
+
+
+def extract_events_and_ops(s: str, funcs: list[dict]):
+    events=[]; ops=[]; uaf_candidates=[]
+    # Per-function approximate freed-variable tracking for repeated free calls.
+    for f in funcs:
+        fn=f['name']; base=line_at(s,f['start']); freed={}
+        for off,raw in enumerate(f['body'].splitlines()):
+            ln=base+off; st=raw.strip()
+            if not st: continue
+            # Allocation APIs.
+            for m in re.finditer(r'\b(' + IDENT + r')\s*=\s*(?:\([^;()]*\)\s*)?(malloc|calloc|realloc|kmalloc|kzalloc|kcalloc|vmalloc|vzalloc)\s*\(',st):
+                var,api=m.groups(); ops.append(Operation('allocation',var,fn,ln,st))
+                if api=='realloc': events.append(Event('reallocation',var,fn,ln,st,status='reallocation_semantics_need_path_check'))
+            # C++ new allocation.
+            m=re.search(r'\b(' + IDENT + r')\s*=\s*new\b',st)
+            if m: ops.append(Operation('allocation',m.group(1),fn,ln,st))
+            # Pointer reassignment (exclude obvious declarations only loosely).
+            m=re.search(r'\b(' + IDENT + r')\s*=\s*([^;]+);',st)
+            if m:
+                lhs,rhs=m.groups(); rhs0=rhs.strip()
+                if lhs not in KEYWORDS and not re.search(r'\b(?:malloc|calloc|realloc|kmalloc|new)\s*\(',rhs0):
+                    if re.match(r'^(?:NULL|nullptr|0)\s*$',rhs0):
+                        events.append(Event('null_assignment',lhs,fn,ln,st))
+                    elif root_var(rhs0) and root_var(rhs0)!=lhs:
+                        events.append(Event('pointer_reassignment',lhs,fn,ln,st))
+            # Free/deallocation calls.
+            fm=re.search(r'\b(free|kfree|kvfree|vfree)\s*\(\s*([^,()]*)\s*\)',st)
+            if fm:
+                var=root_var(fm.group(2))
+                if var:
+                    ops.append(Operation('free',var,fn,ln,st))
+                    if var in freed:
+                        events.append(Event('double_free_candidate',var,fn,ln,st,
+                                            status='potential_double_free_same_variable'))
+                        uaf_candidates.append({'candidate':'potential_double_free','variable':var,'function':fn,'line':ln,'first_free_line':freed[var],'evidence':st})
+                    else: freed[var]=ln
+            dm=re.search(r'\bdelete\s*(?:\[\s*\])?\s*('+IDENT+r')',st)
+            if dm:
+                var=dm.group(1); ops.append(Operation('free',var,fn,ln,st))
+                if var in freed:
+                    events.append(Event('double_free_candidate',var,fn,ln,st,status='potential_double_free_same_variable'))
+                    uaf_candidates.append({'candidate':'potential_double_free','variable':var,'function':fn,'line':ln,'first_free_line':freed[var],'evidence':st})
+                else: freed[var]=ln
+            # Candidate access sites.
+            access=set()
+            for pat in [r'\*\s*('+IDENT+r')\b',r'\b('+IDENT+r')\s*->\s*'+IDENT,r'\b('+IDENT+r')\s*\[']:
+                access.update(re.findall(pat,st))
+            for var in access:
+                if var not in KEYWORDS:
+                    ops.append(Operation('access',var,fn,ln,st))
+                    if var in freed:
+                        uaf_candidates.append({'candidate':'potential_uaf','variable':var,'function':fn,'line':ln,'free_line':freed[var],'evidence':st})
+            # Ownership-transfer candidates: return pointer, or pass pointer to ownership-like API.
+            if re.search(r'\breturn\s+&?'+IDENT+r'\s*;',st):
+                m=re.search(r'\breturn\s+&?('+IDENT+r')\s*;',st)
+                if m: events.append(Event('ownership_transfer_candidate',m.group(1),fn,ln,st,status='ownership_not_proven'))
+            if re.search(r'\b(?:set|take|adopt|attach|register|insert|push|append|transfer)\w*\s*\(',st,re.I):
+                cm=re.search(r'\w+\s*\((.*?)\)',st)
+                if cm:
+                    for arg in split_args(cm.group(1)):
+                        v=root_var(arg)
+                        if v: events.append(Event('ownership_transfer_candidate',v,fn,ln,st,status='ownership_not_proven'))
+            # Reference-count indicators: known APIs and common refcount-like identifiers.
+            for api in REF_INC_APIS | REF_DEC_APIS:
+                if re.search(r'\b'+re.escape(api)+r'\s*\(',st):
+                    m=re.search(r'\b'+re.escape(api)+r'\s*\((.*?)\)',st); v=root_var(m.group(1)) if m else None
+                    events.append(Event('reference_count_increment' if api in REF_INC_APIS else 'reference_count_decrement',v or '',fn,ln,st,status='api_name_heuristic'))
+            if re.search(r'\b(?:refcount|ref_count|use_count|refs|references)\w*\s*(?:\+\+|--|\+=\s*1|-=\s*1|=)',st,re.I):
+                events.append(Event('reference_count_update','',fn,ln,st,status='identifier_pattern_heuristic'))
+            # Variadic argument-list handling is recorded separately from pointer aliases.
+            for vap in ('va_start','va_arg','va_copy','va_end'):
+                if re.search(r'\b'+vap+r'\s*\(',st):
+                    events.append(Event('variadic_argument_handling','',fn,ln,st,status='va_list_macro_detected'))
+    return events,ops,uaf_candidates
+
+
+def enrich_double_free_with_aliases(events, aliases):
+    # Add alias-linked duplicate-free candidates conservatively.
+    parent={}
+    def find(x):
+        parent.setdefault(x,x)
+        if parent[x]!=x: parent[x]=find(parent[x])
+        return parent[x]
+    def union(a,b):
+        ra,rb=find(a),find(b)
+        if ra!=rb: parent[rb]=ra
+    for a in aliases:
+        # Only direct-like pointer relations are unioned; fields/casts are retained as evidence, not merged blindly.
+        if a.relation in {'direct_assignment','type_cast','global_variable','interprocedural_parameter'}:
+            union(a.source,a.destination)
+    for e in events:
+        if e.event=='double_free_candidate': e.object_group=find(e.variable)
+
+
+def detect_alias_double_free(ops: list[Operation], aliases: list[Alias], existing: list[dict]):
+    """Find same-function frees of names connected by simple alias evidence."""
+    parent = {}
+    def find(x):
+        parent.setdefault(x, x)
+        if parent[x] != x:
+            parent[x] = find(parent[x])
+        return parent[x]
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+    for a in aliases:
+        if a.relation in {"direct_assignment", "type_cast", "global_variable", "interprocedural_parameter"}:
+            # Do not merge synthetic field labels or address/deref expressions.
+            if not any(ch in a.source + a.destination for ch in "*.&"):
+                union(a.source.replace("GLOBAL::", ""), a.destination.replace("GLOBAL::", ""))
+    frees = defaultdict(list)
+    for op in ops:
+        if op.kind == "free":
+            frees[(op.function, find(op.variable))].append(op)
+    known = {(x.get("function"), x.get("line")) for x in existing if x.get("candidate") == "potential_double_free"}
+    for (fn, group), items in frees.items():
+        if len(items) > 1:
+            for later in items[1:]:
+                if (fn, later.line) not in known:
+                    existing.append({"candidate": "potential_double_free", "variable": later.variable,
+                                     "function": fn, "line": later.line,
+                                     "first_free_line": items[0].line,
+                                     "evidence": later.evidence + " [alias-linked candidate]"})
+    return existing
+
+
+def write_csv(path: Path, rows: list, fields: list[str]):
+    with path.open('w',newline='',encoding='utf-8-sig') as f:
+        w=csv.DictWriter(f,fieldnames=fields); w.writeheader()
+        for r in rows: w.writerow(asdict(r) if hasattr(r,'__dataclass_fields__') else r)
+
+
+def render_mlg(ops, aliases, outpath: Path):
+    try:
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Circle, Polygon, Rectangle, Trapezoid
+    except ImportError:
+        print('matplotlib unavailable; PNG skipped (install with: py -m pip install matplotlib)'); return
+    items=[]
+    for x in ops: items.append((x.line,0,x.kind,x.variable,x.function))
+    for x in aliases: items.append((x.line,1,'alias',x.source+'->'+x.destination,x.function))
+    items.sort(key=lambda z:(z[0],z[1]))
+    if not items: return
+    fig,ax=plt.subplots(figsize=(max(12,min(28,len(items)*1.15)),5.5)); ax.set_xlim(-1,len(items)*1.5); ax.set_ylim(-1.8,1.5); ax.axis('off')
+    ids={}
+    def vid(v):
+        if v not in ids: ids[v]=len(ids)+1
+        return ids[v]
+    for i,(ln,_,kind,var,fn) in enumerate(items):
+        x=i*1.5
+        if kind=='allocation':
+            ax.add_patch(Circle((x,0),.38,facecolor='lightcoral',edgecolor='black')); label=f'alloc\nV{vid(var)}'
+        elif kind=='free':
+            ax.add_patch(Polygon([(x-.4,-.3),(x+.4,-.3),(x,.38)],facecolor='lightgreen',edgecolor='black')); label=f'free\nV{vid(var)}'
+        elif kind=='access':
+            ax.add_patch(Rectangle((x-.43,-.3),.86,.6,facecolor='lightblue',edgecolor='black')); label=f'access\nV{vid(var)}'
+        else:
+            src,dst=var.split('->',1); ax.add_patch(Trapezoid((x-.48,-.27),.96,.54,.12,facecolor='ivory',edgecolor='black')); label=f'alias\nV{vid(src)}→V{vid(dst)}'
+        ax.text(x,0,label,ha='center',va='center',fontsize=7); ax.text(x,-.95,f'{fn}:{ln}',ha='center',fontsize=6,rotation=35)
+    ax.set_title('MLG Static Memory Features (candidate extraction)'); fig.tight_layout(); fig.savefig(outpath,dpi=300,bbox_inches='tight'); plt.close(fig)
+
+
+def analyze_file(path: Path, outdir: Path):
+    raw=path.read_text(encoding='utf-8',errors='ignore'); src=clean_source(raw)
+    funcs=parse_functions(src)
+    aliases=extract_aliases(src,funcs)
+    events,ops,candidates=extract_events_and_ops(src,funcs)
+    enrich_double_free_with_aliases(events,aliases)
+    candidates=detect_alias_double_free(ops,aliases,candidates)
+    outdir.mkdir(parents=True,exist_ok=True); stem=path.stem
+    payload={
+      'input_file':str(path),'function_count':len(funcs),
+      'functions':[{'name':f['qualified'],'parameters':f['params'],'variadic':f['variadic']} for f in funcs],
+      'pointer_aliases':[asdict(x) for x in aliases],
+      'lifecycle_events':[asdict(x) for x in events],
+      'memory_operations':[asdict(x) for x in ops],
+      'candidate_findings':candidates,
+      'model_interface':{'classification':'binary','labels':{'0':'Non-UAF','1':'UAF'},'static_analysis_output':'candidate evidence only; does not add Feasible/Confirmed model classes'},
+      'limitations':['Regex/heuristic extraction; not a full C/C++ parser.','Path-insensitive; no branch feasibility or symbolic execution.','No complete points-to analysis or sound alias guarantee.','No runtime object-identity proof, inter-entry execution order, or concurrency/happens-before analysis.','Reallocation success/failure, ownership transfer, and reference-count semantics require project-specific reasoning.','Potential UAF/Double Free findings are candidates, not confirmed vulnerabilities.']
+    }
+    (outdir/f'{stem}_analysis.json').write_text(json.dumps(payload,indent=2,ensure_ascii=False),encoding='utf-8')
+    alias_fields=list(asdict(aliases[0]).keys()) if aliases else list(Alias.__dataclass_fields__.keys())
+    event_fields=list(asdict(events[0]).keys()) if events else list(Event.__dataclass_fields__.keys())
+    write_csv(outdir/f'{stem}_aliases.csv',aliases,alias_fields)
+    write_csv(outdir/f'{stem}_lifecycle.csv',events,event_fields)
+    cand_fields=['candidate','variable','function','line','free_line','first_free_line','evidence']
+    write_csv(outdir/f'{stem}_uaf_candidates.csv',candidates,cand_fields)
+    render_mlg(ops,aliases,outdir/f'{stem}_mlg.png')
+    counts=defaultdict(int)
+    for a in aliases: counts[a.relation]+=1
+    evcounts=defaultdict(int)
+    for e in events: evcounts[e.event]+=1
+    print(f'\n[{path.name}] functions={len(funcs)} operations={len(ops)} aliases={len(aliases)} lifecycle_events={len(events)}')
+    for k,v in sorted(counts.items()): print(f'  alias/{k}: {v}')
+    for k,v in sorted(evcounts.items()): print(f'  lifecycle/{k}: {v}')
+    print('  candidates:',len(candidates),' | output:',outdir.resolve())
+
+
+def main():
+    ap=argparse.ArgumentParser(description='Enhanced rule-based C/C++ pointer alias and lifecycle analyzer')
+    ap.add_argument('input',help='C/C++ source file or directory (recursive)')
+    ap.add_argument('-o','--output',default='mlg_static_analysis_output',help='output directory')
+    args=ap.parse_args(); p=Path(args.input)
+    if not p.exists(): raise SystemExit(f'Input not found: {p}')
+    files=[p] if p.is_file() and p.suffix.lower() in C_EXTS else sorted(x for x in p.rglob('*') if x.is_file() and x.suffix.lower() in C_EXTS) if p.is_dir() else []
+    if not files: raise SystemExit('No supported C/C++ source files found.')
+    out=Path(args.output)
+    for f in files:
+        try: analyze_file(f,out)
+        except Exception as e: print(f'ERROR {f}: {e}')
+
+if __name__=='__main__': main()
